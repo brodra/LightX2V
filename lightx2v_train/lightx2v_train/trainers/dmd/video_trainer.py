@@ -351,17 +351,20 @@ class VideoDmdTrainer(DmdTrainer):
 
         samples = self._iter_train_samples()
         while current_iter < max_train_iters:
+            logger.info("[train] iter={}/{} → student begin", current_iter + 1, max_train_iters)
             student_result = self._train_one_stage(
                 samples,
                 stage="student",
                 grad_accum_iters=grad_accum_iters,
             )
+            logger.info("[train] iter={}/{} student done → fake×{} begin", current_iter + 1, max_train_iters, self.fake_update_ratio)
             loss_dmd_value = student_result["dmd"]
             loss_div_value = student_result["div_loss"]
             loss_real_dmd_value = student_result["real_dmd"]
             loss_fake_value = 0.0
             loss_fake_real_value = 0.0
-            for _ in range(self.fake_update_ratio):
+            for fake_idx in range(self.fake_update_ratio):
+                logger.info("[train] iter={}/{} fake ({}/{}) begin", current_iter + 1, max_train_iters, fake_idx + 1, self.fake_update_ratio)
                 fake_result = self._train_one_stage(
                     samples,
                     stage="fake",
@@ -371,6 +374,7 @@ class VideoDmdTrainer(DmdTrainer):
                 loss_fake_real_value += fake_result["fake_real"]
             loss_fake_value /= self.fake_update_ratio
             loss_fake_real_value /= self.fake_update_ratio
+            logger.info("[train] iter={}/{} all stages done", current_iter + 1, max_train_iters)
 
             current_iter += 1
             display_fake = reduce_mean(loss_fake_value)

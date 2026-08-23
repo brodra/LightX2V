@@ -16,6 +16,10 @@ _LAZY_EXPORTS = {
         ".dmd.ltx_trainer",
         "LTX2T2AVDmdTrainer",
     ),
+    "MiniMaxH3Ref2VADmdTrainer": (
+        ".dmd.minimax_h3_ref2va_trainer",
+        "MiniMaxH3Ref2VADmdTrainer",
+    ),
     "LTX2T2AVFlowTrainer": (".flow", "LTX2T2AVFlowTrainer"),
     "LTX2T2AVTeacherForcingTrainer": (
         ".tf",
@@ -59,6 +63,7 @@ __all__ = [
     "FlowMatchingTrainer",
     "LTX2T2AVArDmdTrainer",
     "LTX2T2AVDmdTrainer",
+    "MiniMaxH3Ref2VADmdTrainer",
     "LTX2T2AVFlowTrainer",
     "LTX2T2AVTeacherForcingTrainer",
     "LingBotVideoDmdTrainer",

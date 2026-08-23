@@ -22,13 +22,26 @@ def _transformer_class():
     return MiniMaxH3Transformer3DModel
 
 
-def resolve_transformer_dir(model_path: str | Path) -> Path:
-    """Accept either the converted model root or its transformer directory."""
+def resolve_transformer_dir(model_path: str | Path, transformer_subfolder: str | None = None) -> Path:
+    """Accept the converted model root or one explicit transformer directory."""
     path = Path(model_path).expanduser().resolve()
-    if (path / "transformer" / "config.json").is_file():
-        path = path / "transformer"
-    elif not (path / "config.json").is_file():
-        raise FileNotFoundError(f"MiniMax-H3 Diffusers transformer config not found below {path}. Use the converted model root containing transformer/config.json.")
+    candidate_subfolders = []
+    if transformer_subfolder:
+        candidate_subfolders.append(transformer_subfolder)
+    if "transformer" not in candidate_subfolders:
+        candidate_subfolders.append("transformer")
+    for subfolder in candidate_subfolders:
+        candidate = path / subfolder / "config.json"
+        if candidate.is_file():
+            path = candidate.parent
+            break
+    else:
+        if not (path / "config.json").is_file():
+            searched = ", ".join(candidate_subfolders)
+            raise FileNotFoundError(
+                f"MiniMax-H3 Diffusers transformer config not found below {path}. "
+                f"Expected one of [{searched}] or a direct transformer directory containing config.json."
+            )
     with (path / "config.json").open("r", encoding="utf-8") as handle:
         config = json.load(handle)
     if config.get("_class_name") != "MiniMaxH3Transformer3DModel" or "num_refiner_layers" not in config:
@@ -46,9 +59,10 @@ def load_minimax_h3_transformer(
     torch_dtype: torch.dtype | None = None,
     local_files_only: bool = True,
     attention_backend: str | None = None,
+    transformer_subfolder: str | None = None,
 ):
     """Load the official trainable H3 module without LightX2V MMWeight."""
-    transformer_dir = resolve_transformer_dir(model_path)
+    transformer_dir = resolve_transformer_dir(model_path, transformer_subfolder=transformer_subfolder)
     cls = _transformer_class()
     transformer = cls.from_pretrained(
         str(transformer_dir),

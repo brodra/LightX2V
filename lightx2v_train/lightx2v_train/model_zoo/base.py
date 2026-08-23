@@ -9,12 +9,18 @@ from huggingface_hub import split_torch_state_dict_into_shards
 from loguru import logger
 from peft import LoraConfig
 from peft.utils import get_peft_model_state_dict, set_peft_model_state_dict
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save as _safetensors_save_bytes
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
 from lightx2v_train.runtime.distributed import is_main_process
 from lightx2v_train.runtime.fsdp import is_fsdp2_module
 from lightx2v_train.utils.utils import get_running_dtype
+
+
+def _save_safetensors_to_path(tensor_dict, filepath, metadata=None):
+    data = _safetensors_save_bytes(tensor_dict, metadata=metadata)
+    with open(filepath, "wb") as f:
+        f.write(data)
 
 
 class BaseModel:
@@ -215,7 +221,7 @@ class BaseModel:
         if hasattr(self.pipeline_cls, "save_lora_weights"):
             self.pipeline_cls.save_lora_weights(output_dir, lora_state_dict, safe_serialization=True)
         else:
-            save_file(lora_state_dict, os.path.join(output_dir, "pytorch_lora_weights.safetensors"))
+            _save_safetensors_to_path(lora_state_dict, os.path.join(output_dir, "pytorch_lora_weights.safetensors"))
 
     def _get_lora_state_dict_for_save(self, adapter_name=None):
         denoiser = self.denoiser_module()
@@ -320,7 +326,7 @@ class BaseModel:
 
         for filename, tensors in state_dict_split.filename_to_tensors.items():
             shard = {tensor: state_dict[tensor].contiguous() for tensor in tensors}
-            save_file(shard, os.path.join(save_dir, filename), metadata={"format": "pt"})
+            _save_safetensors_to_path(shard, os.path.join(save_dir, filename), metadata={"format": "pt"})
 
         if state_dict_split.is_sharded:
             index = {

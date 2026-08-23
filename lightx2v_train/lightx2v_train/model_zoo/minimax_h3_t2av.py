@@ -33,6 +33,7 @@ class MiniMaxH3T2AVModel(BaseModel):
             torch_dtype=self.transformer_param_dtype,
             local_files_only=bool(config.get("local_files_only", True)),
             attention_backend=config.get("attention_backend"),
+            transformer_subfolder=config.get("transformer_subfolder"),
         )
         self.transformer.to(self.device)
 
