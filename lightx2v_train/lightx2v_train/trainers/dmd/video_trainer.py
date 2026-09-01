@@ -131,6 +131,35 @@ class VideoDmdTrainer(DmdTrainer):
         self.fake_real_lora_config = copy.deepcopy(self.fake_lora_config)
         self.fake_real_optimizer_config = copy.deepcopy(self.fake_optimizer_config)
 
+    def _log_stage_profile(
+        self,
+        stage,
+        phase,
+        component,
+        event,
+        micro_idx=None,
+        iter_idx=None,
+        stage_idx=None,
+        **details,
+    ):
+        iter_idx = getattr(self, "_profile_iter_idx", None) if iter_idx is None else iter_idx
+        stage_idx = getattr(self, "_profile_stage_idx", None) if stage_idx is None else stage_idx
+        micro = "all" if micro_idx is None else str(micro_idx + 1)
+        detail_text = ""
+        if details:
+            detail_text = " " + " ".join(f"{key}={value}" for key, value in details.items())
+        logger.info(
+            "[stage-profile] iter={} stage_idx={} stage={} micro={} phase={} component={} event={}{}",
+            iter_idx if iter_idx is not None else "unknown",
+            stage_idx if stage_idx is not None else "unknown",
+            stage,
+            micro,
+            phase,
+            component,
+            event,
+            detail_text,
+        )
+
     def _prepare_cached_condition(self, condition):
         if torch.is_tensor(condition):
             prompt_embed = condition
@@ -351,30 +380,30 @@ class VideoDmdTrainer(DmdTrainer):
 
         samples = self._iter_train_samples()
         while current_iter < max_train_iters:
-            logger.info("[train] iter={}/{} → student begin", current_iter + 1, max_train_iters)
             student_result = self._train_one_stage(
                 samples,
                 stage="student",
                 grad_accum_iters=grad_accum_iters,
+                current_iter=current_iter + 1,
+                stage_idx=1,
             )
-            logger.info("[train] iter={}/{} student done → fake×{} begin", current_iter + 1, max_train_iters, self.fake_update_ratio)
             loss_dmd_value = student_result["dmd"]
             loss_div_value = student_result["div_loss"]
             loss_real_dmd_value = student_result["real_dmd"]
             loss_fake_value = 0.0
             loss_fake_real_value = 0.0
             for fake_idx in range(self.fake_update_ratio):
-                logger.info("[train] iter={}/{} fake ({}/{}) begin", current_iter + 1, max_train_iters, fake_idx + 1, self.fake_update_ratio)
                 fake_result = self._train_one_stage(
                     samples,
                     stage="fake",
                     grad_accum_iters=grad_accum_iters,
+                    current_iter=current_iter + 1,
+                    stage_idx=fake_idx + 2,
                 )
                 loss_fake_value += fake_result["loss"]
                 loss_fake_real_value += fake_result["fake_real"]
             loss_fake_value /= self.fake_update_ratio
             loss_fake_real_value /= self.fake_update_ratio
-            logger.info("[train] iter={}/{} all stages done", current_iter + 1, max_train_iters)
 
             current_iter += 1
             display_fake = reduce_mean(loss_fake_value)
@@ -415,7 +444,9 @@ class VideoDmdTrainer(DmdTrainer):
 
         logger.info("[train] finished iter={}/{}", current_iter, max_train_iters)
 
-    def _train_one_stage(self, samples, stage, grad_accum_iters):
+    def _train_one_stage(self, samples, stage, grad_accum_iters, current_iter=None, stage_idx=None):
+        self._profile_iter_idx = current_iter
+        self._profile_stage_idx = stage_idx
         if stage == "student":
             optimizer = self.optimizer
             scheduler = self.lr_scheduler
@@ -429,11 +460,16 @@ class VideoDmdTrainer(DmdTrainer):
         else:
             raise ValueError(f"Unsupported {self.trainer_name} training stage: {stage}")
 
+        self._log_stage_profile(stage, "stage", "total", "begin", grad_accum_iters=grad_accum_iters)
+        self._log_stage_profile(stage, "setup", "optimizer_zero_grad", "begin")
         optimizer.zero_grad(set_to_none=True)
+        self._log_stage_profile(stage, "setup", "optimizer_zero_grad", "end")
         loss_value = 0.0
         use_real_data_fake = self.real_data_fake_trick.enabled_for("main")
         if stage == "fake" and use_real_data_fake:
+            self._log_stage_profile(stage, "setup", "fake_real_zero_grad", "begin")
             self.fake_real_optimizer.zero_grad(set_to_none=True)
+            self._log_stage_profile(stage, "setup", "fake_real_zero_grad", "end")
         if stage == "student":
             metric_values = {
                 "div_loss": 0.0,
@@ -442,17 +478,30 @@ class VideoDmdTrainer(DmdTrainer):
         else:
             metric_values = {"fake_real": 0.0}
         for micro_idx in range(grad_accum_iters):
+            self._log_stage_profile(stage, "micro", "total", "begin", micro_idx)
+            self._log_stage_profile(stage, "input", "sample_fetch", "begin", micro_idx)
             sample = next(samples)
+            self._log_stage_profile(stage, "input", "sample_fetch", "end", micro_idx)
+            self._log_stage_profile(stage, "input", "encode_conditions", "begin", micro_idx)
             conditions = self._encode_conditions(sample)
+            self._log_stage_profile(stage, "input", "encode_conditions", "end", micro_idx)
+            self._log_stage_profile(stage, "input", "latent_shape", "begin", micro_idx)
             latent_shape = self._latent_shape(sample)
+            self._log_stage_profile(stage, "input", "latent_shape", "end", micro_idx)
+            self._log_stage_profile(stage, "input", "sample_initial_latents", "begin", micro_idx)
             initial_noise = self.sample_initial_latents(latent_shape)
+            self._log_stage_profile(stage, "input", "sample_initial_latents", "end", micro_idx)
+            self._log_stage_profile(stage, "setup", "set_gradient_sync", "begin", micro_idx)
             set_sync((stage == "student" and use_real_data_fake) or micro_idx == grad_accum_iters - 1)
+            self._log_stage_profile(stage, "setup", "set_gradient_sync", "end", micro_idx)
+            self._log_stage_profile(stage, "forward", "forward_loss", "begin", micro_idx)
             result = self.forward_loss(
                 latent_shape,
                 conditions,
                 stage=stage,
                 initial_noise=initial_noise,
             )
+            self._log_stage_profile(stage, "forward", "forward_loss", "end", micro_idx)
             if isinstance(result, dict):
                 loss = result["loss"]
                 for name, value in result.items():
@@ -462,55 +511,101 @@ class VideoDmdTrainer(DmdTrainer):
                 del result
             else:
                 loss = result
+            self._log_stage_profile(stage, "backward", "main_loss", "begin", micro_idx)
             (loss / grad_accum_iters).backward()
-            loss_value += loss.item() / grad_accum_iters
+            self._log_stage_profile(stage, "backward", "main_loss", "end", micro_idx)
+            loss_item = loss.item()
+            self._log_stage_profile(stage, "loss", "main_loss", "info", micro_idx, value=f"{loss_item:.6f}")
+            loss_value += loss_item / grad_accum_iters
             del loss
             if stage == "student" and self.diversity_trick.enabled:
+                self._log_stage_profile(stage, "backward", "diversity_loss", "begin", micro_idx)
                 div_raw, _ = self._backward_diversity_loss(
                     initial_noise,
                     conditions,
                     grad_accum_iters,
                 )
+                self._log_stage_profile(stage, "backward", "diversity_loss", "end", micro_idx)
+                self._log_stage_profile(stage, "loss", "diversity_loss", "info", micro_idx, value=f"{div_raw:.6f}")
                 metric_values["div_loss"] += div_raw
             del initial_noise
             if stage == "student" and use_real_data_fake:
+                self._log_stage_profile(stage, "forward", "real_data_fake_loss", "begin", micro_idx)
                 real_result = self.real_data_fake_trick.student_loss(
                     self._real_data_fake_context(
                         sample,
                         conditions,
                     )
                 )
+                self._log_stage_profile(stage, "forward", "real_data_fake_loss", "end", micro_idx)
+                self._log_stage_profile(stage, "backward", "real_data_fake_loss", "begin", micro_idx)
                 (real_result.loss / grad_accum_iters).backward()
-                metric_values["real_dmd"] += real_result.metrics["real_dmd"].item() / grad_accum_iters
+                self._log_stage_profile(stage, "backward", "real_data_fake_loss", "end", micro_idx)
+                real_dmd_item = real_result.metrics["real_dmd"].item()
+                self._log_stage_profile(stage, "loss", "real_dmd", "info", micro_idx, value=f"{real_dmd_item:.6f}")
+                metric_values["real_dmd"] += real_dmd_item / grad_accum_iters
                 del real_result
             elif stage == "fake" and use_real_data_fake:
+                self._log_stage_profile(stage, "setup", "fake_real_set_gradient_sync", "begin", micro_idx)
                 self._set_fake_real_gradient_sync(micro_idx == grad_accum_iters - 1)
+                self._log_stage_profile(stage, "setup", "fake_real_set_gradient_sync", "end", micro_idx)
+                self._log_stage_profile(stage, "forward", "fake_real_loss", "begin", micro_idx)
                 fake_real_result = self.real_data_fake_trick.fake_loss(
                     self._real_data_fake_context(
                         sample,
                         conditions,
                     )
                 )
+                self._log_stage_profile(stage, "forward", "fake_real_loss", "end", micro_idx)
+                self._log_stage_profile(stage, "backward", "fake_real_loss", "begin", micro_idx)
                 (fake_real_result.loss / grad_accum_iters).backward()
-                metric_values["fake_real"] += fake_real_result.metrics["fake_real"].item() / grad_accum_iters
+                self._log_stage_profile(stage, "backward", "fake_real_loss", "end", micro_idx)
+                fake_real_item = fake_real_result.metrics["fake_real"].item()
+                self._log_stage_profile(stage, "loss", "fake_real", "info", micro_idx, value=f"{fake_real_item:.6f}")
+                metric_values["fake_real"] += fake_real_item / grad_accum_iters
                 del fake_real_result
+            self._log_stage_profile(stage, "micro", "total", "end", micro_idx)
 
+        self._log_stage_profile(stage, "step", "sequence_parallel_grad_sync", "begin")
         self._sync_sequence_parallel_grads(params)
+        self._log_stage_profile(stage, "step", "sequence_parallel_grad_sync", "end")
+        self._log_stage_profile(stage, "step", "clip_grad_norm", "begin")
         torch.nn.utils.clip_grad_norm_(params, self.max_grad_norm)
+        self._log_stage_profile(stage, "step", "clip_grad_norm", "end")
+        self._log_stage_profile(stage, "step", "optimizer_step", "begin")
         optimizer.step()
+        self._log_stage_profile(stage, "step", "optimizer_step", "end")
         if stage == "student":
+            self._log_stage_profile(stage, "step", "after_student_optimizer_step", "begin")
             self._after_student_optimizer_step("main")
+            self._log_stage_profile(stage, "step", "after_student_optimizer_step", "end")
+        self._log_stage_profile(stage, "step", "scheduler_step", "begin")
         scheduler.step()
+        self._log_stage_profile(stage, "step", "scheduler_step", "end")
+        self._log_stage_profile(stage, "step", "final_zero_grad", "begin")
         optimizer.zero_grad(set_to_none=True)
+        self._log_stage_profile(stage, "step", "final_zero_grad", "end")
         if stage == "fake" and use_real_data_fake:
+            self._log_stage_profile(stage, "step", "fake_real_sequence_parallel_grad_sync", "begin")
             self._sync_sequence_parallel_grads(self.fake_real_trainable_params)
+            self._log_stage_profile(stage, "step", "fake_real_sequence_parallel_grad_sync", "end")
+            self._log_stage_profile(stage, "step", "fake_real_clip_grad_norm", "begin")
             torch.nn.utils.clip_grad_norm_(
                 self.fake_real_trainable_params,
                 self.max_grad_norm,
             )
+            self._log_stage_profile(stage, "step", "fake_real_clip_grad_norm", "end")
+            self._log_stage_profile(stage, "step", "fake_real_optimizer_step", "begin")
             self.fake_real_optimizer.step()
+            self._log_stage_profile(stage, "step", "fake_real_optimizer_step", "end")
+            self._log_stage_profile(stage, "step", "fake_real_scheduler_step", "begin")
             self.fake_real_lr_scheduler.step()
+            self._log_stage_profile(stage, "step", "fake_real_scheduler_step", "end")
+            self._log_stage_profile(stage, "step", "fake_real_final_zero_grad", "begin")
             self.fake_real_optimizer.zero_grad(set_to_none=True)
+            self._log_stage_profile(stage, "step", "fake_real_final_zero_grad", "end")
+        self._log_stage_profile(stage, "loss", "stage_loss", "info", value=f"{loss_value:.6f}")
+        self._log_stage_profile(stage, "stage", "total", "end")
         if metric_values:
             return {
                 "loss": loss_value,

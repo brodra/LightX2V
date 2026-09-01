@@ -137,13 +137,6 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                 self.model.patch_size,
                 pad_to_multiple=pad_to_multiple,
             ).to(self.model.device)
-            if layout.num_padding_rows:
-                logger.info(
-                    "[minimax-h3][cp-pad] sequence_length={} padding_rows={} multiple={}",
-                    layout.sequence_length,
-                    layout.num_padding_rows,
-                    pad_to_multiple,
-                )
             self._layout_cache[key] = layout
         return layout
 
@@ -169,13 +162,31 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                 return_dict=False,
             )
 
-    def run_back_simulation(self, condition, latent_shape, end_step_idx, grad_enabled, xt=None):
-        logger.info("[run_back_sim] begin end_step={} grad={}", end_step_idx, grad_enabled)
+    def run_back_simulation(self, condition, latent_shape, end_step_idx, grad_enabled, xt=None, stage=None):
+        self._log_stage_profile(
+            stage,
+            "forward",
+            "student_rollout",
+            "begin",
+            step_idx="all",
+            step_total=end_step_idx + 1,
+            end_step=end_step_idx,
+            grad=grad_enabled,
+        )
         if xt is None:
             xt = self.sample_initial_latents(latent_shape)
         self.model.transformer.train()
         x0 = None
         for step_idx in range(end_step_idx + 1):
+            self._log_stage_profile(
+                stage,
+                "forward",
+                "student_forward",
+                "begin",
+                step_idx=step_idx + 1,
+                step_total=end_step_idx + 1,
+                grad=grad_enabled and step_idx == end_step_idx,
+            )
             video_sigma = self.video_sigmas_cpu[step_idx].to(self.model.device)
             audio_sigma = self.audio_sigmas_cpu[step_idx].to(self.model.device)
             context = torch.enable_grad if grad_enabled and step_idx == end_step_idx else torch.no_grad
@@ -191,7 +202,24 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                 (xt[0].float() + (video_sigma - next_video_sigma) * velocity[0].float()).to(self.latent_dtype),
                 (xt[1].float() + (audio_sigma - next_audio_sigma) * velocity[1].float()).to(self.latent_dtype),
             )
-        logger.info("[run_back_sim] done end_step={}", end_step_idx)
+            self._log_stage_profile(
+                stage,
+                "forward",
+                "student_forward",
+                "end",
+                step_idx=step_idx + 1,
+                step_total=end_step_idx + 1,
+                grad=grad_enabled and step_idx == end_step_idx,
+            )
+        self._log_stage_profile(
+            stage,
+            "forward",
+            "student_rollout",
+            "end",
+            step_idx="all",
+            step_total=end_step_idx + 1,
+            end_step=end_step_idx,
+        )
         return x0[0].to(self.latent_dtype), x0[1].to(self.latent_dtype)
 
     def _sample_renoise_sigmas(self):
@@ -213,39 +241,62 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
         del current_iter
         condition, _ = conditions
         end_step_idx = self._sample_synced_int(0, self.num_inference_steps)
-        logger.info("[forward_loss] stage={} begin end_step={}", stage, end_step_idx)
+        student_steps = end_step_idx + 1
+        fake_steps = 1
+        teacher_steps = 0 if stage == "fake" else 1
+        self._log_stage_profile(
+            stage,
+            "summary",
+            "model_steps",
+            "info",
+            student_steps=student_steps,
+            fake_steps=fake_steps,
+            teacher_steps=teacher_steps,
+            total_steps=student_steps + fake_steps + teacher_steps,
+            end_step=end_step_idx,
+        )
+        self._log_stage_profile(stage, "forward", "forward_loss", "begin")
         generated = self.run_back_simulation(
             condition,
             latent_shape,
             end_step_idx,
             grad_enabled=stage != "fake",
             xt=initial_noise,
+            stage=stage,
         )
+        self._log_stage_profile(stage, "forward", "renoise", "begin")
         sigmas = self._sample_renoise_sigmas()
         noises = (torch.randn_like(generated[0], dtype=torch.float32), torch.randn_like(generated[1], dtype=torch.float32))
         renoised = self._add_noise(generated, noises, sigmas)
+        self._log_stage_profile(stage, "forward", "renoise", "end")
 
         if stage == "fake":
             self.fake_model.transformer.train()
-            logger.info("[forward_loss] stage=fake → fake forward")
+            self._log_stage_profile(stage, "forward", "fake_forward", "begin", step_idx=1, step_total=fake_steps)
             velocity_fake = self._predict_velocity(self.fake_model, renoised, sigmas, condition, latent_shape)
+            self._log_stage_profile(stage, "forward", "fake_forward", "end", step_idx=1, step_total=fake_steps)
             # H3 predicts clean-ward velocity d x(t) / dt = x0 - noise.
             target = (generated[0].float() - noises[0], generated[1].float() - noises[1])
+            self._log_stage_profile(stage, "loss", "fake_loss", "begin")
             loss = weighted_mse_pair(
                 velocity_fake,
                 target,
                 self.video_loss_weight,
                 self.audio_loss_weight,
             )
-            logger.info("[forward_loss] stage=fake done loss={:.6f}", loss.item())
+            self._log_stage_profile(stage, "loss", "fake_loss", "end", value=f"{loss.item():.6f}")
+            self._log_stage_profile(stage, "forward", "forward_loss", "end")
             return loss
 
-        logger.info("[forward_loss] stage=student → fake+teacher forward")
         with torch.no_grad():
             self.fake_model.transformer.eval()
             self.teacher_model.transformer.eval()
+            self._log_stage_profile(stage, "forward", "fake_forward", "begin", step_idx=1, step_total=fake_steps)
             velocity_fake = self._predict_velocity(self.fake_model, renoised, sigmas, condition, latent_shape)
+            self._log_stage_profile(stage, "forward", "fake_forward", "end", step_idx=1, step_total=fake_steps)
+            self._log_stage_profile(stage, "forward", "teacher_forward", "begin", step_idx=1, step_total=teacher_steps)
             velocity_teacher = self._predict_velocity(self.teacher_model, renoised, sigmas, condition, latent_shape)
+            self._log_stage_profile(stage, "forward", "teacher_forward", "end", step_idx=1, step_total=teacher_steps)
             x0_fake = (
                 renoised[0] + sigmas[0] * velocity_fake[0],
                 renoised[1] + sigmas[1] * velocity_fake[1],
@@ -254,6 +305,7 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                 renoised[0] + sigmas[0] * velocity_teacher[0],
                 renoised[1] + sigmas[1] * velocity_teacher[1],
             )
+        self._log_stage_profile(stage, "loss", "dmd_loss", "begin")
         loss = dmd_loss_pair(
             generated,
             x0_fake,
@@ -261,5 +313,6 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             self.video_loss_weight,
             self.audio_loss_weight,
         )
-        logger.info("[forward_loss] stage=student done dmd={:.6f}", loss.item())
+        self._log_stage_profile(stage, "loss", "dmd_loss", "end", value=f"{loss.item():.6f}")
+        self._log_stage_profile(stage, "forward", "forward_loss", "end")
         return {"loss": loss, "dmd": loss.detach()}
