@@ -3,8 +3,17 @@
 from contextlib import nullcontext
 
 import torch
+from loguru import logger
 from peft import LoraConfig, inject_adapter_in_model
 
+from lightx2v_train.runtime.distributed import (
+    get_data_parallel_rank,
+    get_context_parallel_device_mesh,
+    get_rank,
+    get_sequence_parallel_rank,
+    get_sequence_parallel_world_size,
+    is_sequence_parallel_enabled,
+)
 from lightx2v_train.utils.registry import MODEL_REGISTER
 from lightx2v_train.utils.utils import get_running_dtype
 
@@ -39,6 +48,115 @@ class MiniMaxH3T2AVModel(BaseModel):
 
     def denoiser_module(self):
         return self.transformer
+
+    def enable_context_parallel(self):
+        if not is_sequence_parallel_enabled():
+            return
+        if getattr(self.transformer, "_parallel_config", None) is not None:
+            return
+        if not hasattr(self.transformer, "enable_parallelism"):
+            raise ValueError("Installed Diffusers cannot enable context parallelism on MiniMax-H3.")
+
+        from diffusers.models._modeling_parallel import ContextParallelConfig
+
+        cp_config = ContextParallelConfig(
+            ring_degree=1,
+            ulysses_degree=get_sequence_parallel_world_size(),
+            mesh=get_context_parallel_device_mesh(),
+        )
+        if self.config["model"].get("log_context_parallel_shapes", True):
+            self._install_context_parallel_shape_logging()
+        self.transformer.enable_parallelism(config=cp_config)
+        logger.info(
+            "[minimax-h3][cp] enabled rank={} dp_rank={} cp_rank={} cp_size={} backend={}",
+            get_rank(),
+            get_data_parallel_rank(),
+            get_sequence_parallel_rank(),
+            get_sequence_parallel_world_size(),
+            self.config["model"].get("attention_backend"),
+        )
+
+    def _install_context_parallel_shape_logging(self):
+        if getattr(self.transformer, "_lightx2v_cp_shape_hooks_installed", False):
+            return
+        self.transformer._lightx2v_cp_shape_hooks_installed = True
+
+        printed = set()
+
+        def shape_of(value):
+            if torch.is_tensor(value):
+                return tuple(value.shape)
+            if isinstance(value, (list, tuple)):
+                return [shape_of(item) for item in value]
+            if hasattr(value, "sample"):
+                return {
+                    "sample": shape_of(value.sample),
+                    "audio_sample": shape_of(getattr(value, "audio_sample", None)),
+                }
+            if value is None:
+                return None
+            return type(value).__name__
+
+        def log_once(tag, message, *values):
+            if tag in printed:
+                return
+            printed.add(tag)
+            logger.info(
+                "[minimax-h3][cp-shape] rank={} dp_rank={} cp_rank={}/{} {}",
+                get_rank(),
+                get_data_parallel_rank(),
+                get_sequence_parallel_rank(),
+                get_sequence_parallel_world_size(),
+                message.format(*values),
+            )
+
+        def transformer_pre_hook(module, args, kwargs):
+            del module
+            log_once(
+                "transformer_input",
+                "transformer input hidden={} audio={} text={} position_ids={}",
+                shape_of(kwargs.get("hidden_states", args[0] if len(args) > 0 else None)),
+                shape_of(kwargs.get("audio_hidden_states", args[1] if len(args) > 1 else None)),
+                shape_of(kwargs.get("encoder_hidden_states", args[2] if len(args) > 2 else None)),
+                shape_of(kwargs.get("position_ids", args[6] if len(args) > 6 else None)),
+            )
+
+        def rope_hook(module, args, output):
+            del module, args
+            log_once("rope_output", "rope output={}", shape_of(output))
+
+        def block0_hook(module, args, output):
+            del module, args
+            log_once("block0_output", "block0 output={}", shape_of(output))
+
+        def attention_pre_hook(module, args, kwargs):
+            del module
+            hidden_states = kwargs.get("hidden_states", args[0] if args else None)
+            log_once("attention_input", "attention input hidden={}", shape_of(hidden_states))
+
+        def output_head_pre_hook(name):
+            def hook(module, args):
+                del module
+                hidden_states = args[0] if args else None
+                log_once(f"{name}_input", "{} input hidden={}", name, shape_of(hidden_states))
+
+            return hook
+
+        def output_head_hook(name):
+            def hook(module, args, output):
+                del module, args
+                log_once(f"{name}_output", "{} output={}", name, shape_of(output))
+
+            return hook
+
+        self.transformer.register_forward_pre_hook(transformer_pre_hook, with_kwargs=True)
+        self.transformer.rope.register_forward_hook(rope_hook)
+        self.transformer.transformer_blocks[0].register_forward_hook(block0_hook)
+        self.transformer.transformer_blocks[0].attn.register_forward_pre_hook(attention_pre_hook, with_kwargs=True)
+        self.transformer.proj_out.register_forward_pre_hook(output_head_pre_hook("proj_out"))
+        self.transformer.proj_out.register_forward_hook(output_head_hook("proj_out"))
+        self.transformer.audio_proj_out.register_forward_pre_hook(output_head_pre_hook("audio_proj_out"))
+        self.transformer.audio_proj_out.register_forward_hook(output_head_hook("audio_proj_out"))
 
     def transformer_forward_context(self):
         if self.use_autocast and self.device.type == "cuda" and self.running_dtype in {torch.float16, torch.bfloat16}:

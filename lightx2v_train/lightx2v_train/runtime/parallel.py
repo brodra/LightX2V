@@ -1,7 +1,7 @@
 from loguru import logger
 
 from lightx2v_train.runtime.ddp import apply_ddp, ddp_enabled, set_ddp_gradient_sync
-from lightx2v_train.runtime.distributed import is_distributed
+from lightx2v_train.runtime.distributed import is_distributed, is_sequence_parallel_enabled
 from lightx2v_train.runtime.fsdp import apply_fsdp2, fsdp2_enabled
 
 
@@ -10,6 +10,9 @@ def apply_parallel(model, config):
 
     if not is_distributed():
         return model
+
+    if is_sequence_parallel_enabled() and hasattr(model, "enable_context_parallel"):
+        model.enable_context_parallel()
 
     if ddp_enabled(config):
         return apply_ddp(model, config)

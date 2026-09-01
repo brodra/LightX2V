@@ -133,12 +133,12 @@ def init_distributed(config=None):
         if sp_size > 1:
             _DEVICE_MESH = init_device_mesh(
                 "cuda",
-                (dp_size, sp_size),
-                mesh_dim_names=("dp", "sp"),
+                (dp_size, 1, sp_size),
+                mesh_dim_names=("dp", "ring", "ulysses"),
             )
             _FSDP_DEVICE_MESH = _DEVICE_MESH["dp"]
             _DP_GROUP = _DEVICE_MESH["dp"].get_group()
-            _SP_GROUP = _DEVICE_MESH["sp"].get_group()
+            _SP_GROUP = _DEVICE_MESH["ulysses"].get_group()
         else:
             _DEVICE_MESH = init_device_mesh("cuda", (world_size,))
             _FSDP_DEVICE_MESH = _DEVICE_MESH
@@ -212,6 +212,10 @@ def get_device_mesh():
 
 
 def get_parallel_device_mesh():
+    return _DEVICE_MESH
+
+
+def get_context_parallel_device_mesh():
     return _DEVICE_MESH
 
 
