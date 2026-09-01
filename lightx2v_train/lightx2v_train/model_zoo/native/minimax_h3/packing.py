@@ -28,6 +28,7 @@ class MiniMaxH3PackedSequence:
     text_indices: torch.Tensor
     num_condition_video_rows: int = 0
     num_condition_audio_rows: int = 0
+    num_padding_rows: int = 0
 
     def to(self, device):
         return MiniMaxH3PackedSequence(
@@ -39,6 +40,7 @@ class MiniMaxH3PackedSequence:
             text_indices=self.text_indices.to(device),
             num_condition_video_rows=self.num_condition_video_rows,
             num_condition_audio_rows=self.num_condition_audio_rows,
+            num_padding_rows=self.num_padding_rows,
         )
 
 
@@ -74,9 +76,12 @@ def build_packed_sequence(
     latent_width: int,
     num_audio_latents: int,
     patch_size: tuple[int, int, int] = (1, 2, 2),
+    pad_to_multiple: int = 1,
 ) -> MiniMaxH3PackedSequence:
-    """Build the padless T2AV layout ``[text | stereo audio | video]``."""
+    """Build the T2AV layout ``[text | stereo audio | video | optional CP padding]``."""
     patch_t, patch_h, patch_w = patch_size
+    if pad_to_multiple < 1:
+        raise ValueError(f"pad_to_multiple must be >= 1, got {pad_to_multiple}.")
     if patch_t != 1:
         raise ValueError(f"MiniMax-H3 T2AV expects temporal patch size 1, got {patch_size}.")
     if latent_height % patch_h or latent_width % patch_w:
@@ -88,7 +93,9 @@ def build_packed_sequence(
     num_video_rows = num_latent_frames * rows_per_frame
     audio_start = num_text
     video_start = audio_start + num_audio_rows
-    sequence_length = video_start + num_video_rows
+    real_sequence_length = video_start + num_video_rows
+    num_padding_rows = (-real_sequence_length) % pad_to_multiple
+    sequence_length = real_sequence_length + num_padding_rows
 
     position_ids = torch.zeros(sequence_length, 3, dtype=torch.float64)
     position_ids[:num_text, 0] = torch.arange(num_text, dtype=torch.float64)
@@ -108,15 +115,17 @@ def build_packed_sequence(
     video_positions = torch.empty(num_latent_frames, rows_per_frame, 3, dtype=torch.float64)
     video_positions[:, :, 0] = _temporal_grid(num_latent_frames, float(num_text))[:, None]
     video_positions[:, :, 1:] = frame_grid[None]
-    position_ids[video_start:] = video_positions.reshape(-1, 3)
+    position_ids[video_start:real_sequence_length] = video_positions.reshape(-1, 3)
 
     text_indices = torch.arange(num_text, dtype=torch.long)
     audio_indices = torch.arange(audio_start, video_start, dtype=torch.long)
-    video_indices = torch.arange(video_start, sequence_length, dtype=torch.long)
+    video_indices = torch.arange(video_start, real_sequence_length, dtype=torch.long)
     token_tags = torch.empty(sequence_length, dtype=torch.long)
     token_tags[text_indices] = text_token_tags
     token_tags[audio_indices] = AUDIO_TAG
     token_tags[video_indices] = VIDEO_TAG
+    if num_padding_rows:
+        token_tags[real_sequence_length:] = TEXT_TAG
     return MiniMaxH3PackedSequence(
         sequence_length,
         position_ids,
@@ -124,6 +133,7 @@ def build_packed_sequence(
         video_indices,
         audio_indices,
         text_indices,
+        num_padding_rows=num_padding_rows,
     )
 
 

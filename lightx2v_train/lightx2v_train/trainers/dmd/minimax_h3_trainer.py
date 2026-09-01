@@ -9,6 +9,7 @@ from lightx2v_train.model_zoo.native.minimax_h3 import (
     build_row_timesteps,
     video_latent_num_frames,
 )
+from lightx2v_train.runtime.distributed import get_sequence_parallel_world_size, is_sequence_parallel_enabled
 from lightx2v_train.runtime.sequence_parallel import broadcast_sequence_parallel_value
 from lightx2v_train.utils.registry import TRAINER_REGISTER
 
@@ -114,6 +115,7 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             raise ValueError(f"text_token_tags must be one-dimensional, got {tuple(tags.shape)}.")
         if not bool((tags == 1).all()):
             raise ValueError("The initial minimax_h3_t2av_dmd trainer only supports text-only conditions.")
+        pad_to_multiple = get_sequence_parallel_world_size() if is_sequence_parallel_enabled() else 1
         key = (
             int(tags.numel()),
             latent_shape["latent_frames"],
@@ -121,6 +123,7 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             latent_shape["latent_width"],
             latent_shape["audio_latents"],
             self.model.patch_size,
+            pad_to_multiple,
             self.model.device,
         )
         layout = self._layout_cache.get(key)
@@ -132,7 +135,15 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                 latent_shape["latent_width"],
                 latent_shape["audio_latents"],
                 self.model.patch_size,
+                pad_to_multiple=pad_to_multiple,
             ).to(self.model.device)
+            if layout.num_padding_rows:
+                logger.info(
+                    "[minimax-h3][cp-pad] sequence_length={} padding_rows={} multiple={}",
+                    layout.sequence_length,
+                    layout.num_padding_rows,
+                    pad_to_multiple,
+                )
             self._layout_cache[key] = layout
         return layout
 
