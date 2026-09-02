@@ -2,8 +2,11 @@
 """Encode prompt text or VATEX captions into an H3 latent_dataset cache."""
 
 import argparse
+import concurrent.futures
 import glob
 import json
+import math
+import multiprocessing as mp
 import os
 import random
 from pathlib import Path
@@ -20,6 +23,8 @@ def parse_args():
     parser.add_argument("--model-path", default="/data/nvme6/gushiqiao/models/MiniMax-H3")
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--devices", default=None, help="Comma-separated device list for parallel encoding, e.g. cuda:0,cuda:1.")
+    parser.add_argument("--workers-per-device", type=int, default=1, help="Number of independent encoder processes per device.")
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
     parser.add_argument("--max-samples", type=int)
     parser.add_argument("--start-index", type=int, default=0)
@@ -30,7 +35,9 @@ def parse_args():
     parser.add_argument("--prompt-template", default="{caption}", help="Template fields: caption, video_id, lang, caption_index.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run", action="store_true", help="Only parse inputs and report prompt counts; do not load model or write condition tensors.")
+    parser.add_argument("--progress-every", type=int, default=50, help="Print one progress line every N encoded prompts per worker.")
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Skip existing condition files and encode only missing files.")
     return parser.parse_args()
 
 
@@ -198,6 +205,25 @@ def atomic_write_jsonl(path, rows):
     os.replace(temporary, path)
 
 
+def atomic_torch_save(payload, path):
+    path = Path(path)
+    temporary = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
+    torch.save(payload, temporary)
+    os.replace(temporary, path)
+
+
+def parse_devices(args):
+    if args.devices:
+        devices = [item.strip() for item in args.devices.split(",") if item.strip()]
+    else:
+        devices = [args.device]
+    if not devices:
+        raise ValueError("At least one device is required.")
+    if args.workers_per_device < 1:
+        raise ValueError(f"--workers-per-device must be >= 1, got {args.workers_per_device}.")
+    return devices
+
+
 def load_conditioner(model_path, device, dtype):
     try:
         from transformers import Qwen2TokenizerFast, Qwen3VLForConditionalGeneration, Qwen3VLProcessor
@@ -245,9 +271,155 @@ def encode_prompt(text_encoder, tokenizer, processor, prompt, device, output_dty
     return {"prompt_embeds": prompt_embeds, "text_token_tags": text_token_tags}
 
 
+def should_write_condition(path, overwrite, resume):
+    if resume and path.is_file():
+        return False
+    return overwrite or not path.is_file()
+
+
+def build_manifest_rows(prompt_items, start_index):
+    rows = []
+    for local_index, prompt_item in enumerate(prompt_items):
+        source_index = start_index + local_index
+        prompt = prompt_item["prompt"]
+        relative_path = Path("conditions") / f"condition_{source_index:08d}.pt"
+        row = {
+            "id": source_index,
+            "caption": prompt_item.get("caption", prompt),
+            "prompt": prompt,
+            "condition_path": str(relative_path),
+        }
+        for key in ("video_id", "lang", "caption_index", "source_path", "row_index"):
+            if key in prompt_item:
+                row[key] = prompt_item[key]
+        rows.append(row)
+    return rows
+
+
+def encode_prompt_range(worker_id, num_workers, device, args_dict, prompt_items):
+    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args_dict["dtype"]]
+    output_dir = Path(args_dict["output_dir"]).expanduser().resolve()
+    progress_every = max(1, int(args_dict["progress_every"]))
+    processed = 0
+    encoded = 0
+    skipped = 0
+    assigned = math.ceil(max(0, len(prompt_items) - worker_id) / num_workers)
+    print(
+        f"[worker {worker_id + 1}/{num_workers} device={device}] start assigned={assigned}",
+        flush=True,
+    )
+    text_encoder, tokenizer, processor = load_conditioner(args_dict["model_path"], device, dtype)
+    print(
+        f"[worker {worker_id + 1}/{num_workers} device={device}] model_loaded",
+        flush=True,
+    )
+    for local_index in range(worker_id, len(prompt_items), num_workers):
+        prompt_item = prompt_items[local_index]
+        source_index = args_dict["start_index"] + local_index
+        prompt = prompt_item["prompt"]
+        relative_path = Path("conditions") / f"condition_{source_index:08d}.pt"
+        output_path = output_dir / relative_path
+        if should_write_condition(output_path, args_dict["overwrite"], args_dict["resume"]):
+            condition = encode_prompt(text_encoder, tokenizer, processor, prompt, device, dtype)
+            atomic_torch_save(
+                {
+                    "conditioning": {"positive": condition},
+                    "prompt": prompt,
+                    "caption": prompt_item.get("caption", prompt),
+                    "source_index": source_index,
+                    "source_path": prompt_item.get("source_path"),
+                    "row_index": prompt_item.get("row_index"),
+                },
+                output_path,
+            )
+            encoded += 1
+        else:
+            skipped += 1
+        processed += 1
+        if processed == 1 or processed % progress_every == 0 or processed == assigned:
+            print(
+                f"[worker {worker_id + 1}/{num_workers} device={device}] "
+                f"{processed}/{assigned} encoded={encoded} skipped={skipped} {output_path}",
+                flush=True,
+            )
+    return {"processed": processed, "encoded": encoded, "skipped": skipped}
+
+
+def encode_prompts_parallel(args, prompt_items, devices):
+    num_workers = len(devices) * args.workers_per_device
+    worker_devices = [device for device in devices for _ in range(args.workers_per_device)]
+    args_dict = {
+        "model_path": args.model_path,
+        "output_dir": args.output_dir,
+        "dtype": args.dtype,
+        "start_index": args.start_index,
+        "overwrite": args.overwrite,
+        "resume": args.resume,
+        "progress_every": args.progress_every,
+    }
+    print(
+        f"[parallel] devices={','.join(devices)} workers_per_device={args.workers_per_device} "
+        f"workers={num_workers} prompts={len(prompt_items)}",
+        flush=True,
+    )
+    context = mp.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(max_workers=num_workers, mp_context=context) as executor:
+        futures = [
+            executor.submit(
+                encode_prompt_range,
+                worker_id,
+                num_workers,
+                worker_devices[worker_id],
+                args_dict,
+                prompt_items,
+            )
+            for worker_id in range(num_workers)
+        ]
+        total = 0
+        encoded = 0
+        skipped = 0
+        for future in concurrent.futures.as_completed(futures):
+            result = future.result()
+            total += result["processed"]
+            encoded += result["encoded"]
+            skipped += result["skipped"]
+    print(f"[parallel] finished processed={total} encoded={encoded} skipped={skipped}", flush=True)
+
+
+def encode_prompts_single(args, prompt_items):
+    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    text_encoder, tokenizer, processor = load_conditioner(args.model_path, args.device, dtype)
+    progress_every = max(1, args.progress_every)
+    encoded = 0
+    skipped = 0
+    for local_index, prompt_item in enumerate(prompt_items):
+        source_index = args.start_index + local_index
+        prompt = prompt_item["prompt"]
+        relative_path = Path("conditions") / f"condition_{source_index:08d}.pt"
+        output_path = output_dir / relative_path
+        if should_write_condition(output_path, args.overwrite, args.resume):
+            condition = encode_prompt(text_encoder, tokenizer, processor, prompt, args.device, dtype)
+            atomic_torch_save(
+                {
+                    "conditioning": {"positive": condition},
+                    "prompt": prompt,
+                    "caption": prompt_item.get("caption", prompt),
+                    "source_index": source_index,
+                    "source_path": prompt_item.get("source_path"),
+                    "row_index": prompt_item.get("row_index"),
+                },
+                output_path,
+            )
+            encoded += 1
+        else:
+            skipped += 1
+        if local_index == 0 or (local_index + 1) % progress_every == 0 or local_index + 1 == len(prompt_items):
+            print(f"[{local_index + 1}/{len(prompt_items)}] encoded={encoded} skipped={skipped} {output_path}", flush=True)
+
+
 def main():
     args = parse_args()
-    dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
     prompt_items, stats = read_prompts(args.prompts, args)
     total_records = sum(item["records"] for item in stats)
     total_prompts = sum(item["prompts"] for item in stats)
@@ -260,43 +432,19 @@ def main():
     )
     if args.dry_run:
         return
+    if args.resume and args.overwrite:
+        print("[warning] --resume is set; existing condition files will be skipped even though --overwrite was also provided.", flush=True)
     output_dir = Path(args.output_dir).expanduser().resolve()
     condition_dir = output_dir / "conditions"
     condition_dir.mkdir(parents=True, exist_ok=True)
-    text_encoder, tokenizer, processor = load_conditioner(args.model_path, args.device, dtype)
-
-    rows = []
-    for local_index, prompt_item in enumerate(prompt_items):
-        source_index = args.start_index + local_index
-        prompt = prompt_item["prompt"]
-        relative_path = Path("conditions") / f"condition_{source_index:08d}.pt"
-        output_path = output_dir / relative_path
-        if args.overwrite or not output_path.is_file():
-            condition = encode_prompt(text_encoder, tokenizer, processor, prompt, args.device, dtype)
-            torch.save(
-                {
-                    "conditioning": {"positive": condition},
-                    "prompt": prompt,
-                    "caption": prompt_item.get("caption", prompt),
-                    "source_index": source_index,
-                    "source_path": prompt_item.get("source_path"),
-                    "row_index": prompt_item.get("row_index"),
-                },
-                output_path,
-            )
-        row = {
-            "id": source_index,
-            "caption": prompt_item.get("caption", prompt),
-            "prompt": prompt,
-            "condition_path": str(relative_path),
-        }
-        for key in ("video_id", "lang", "caption_index", "source_path", "row_index"):
-            if key in prompt_item:
-                row[key] = prompt_item[key]
-        rows.append(row)
-        print(f"[{local_index + 1}/{len(prompt_items)}] {output_path}", flush=True)
+    devices = parse_devices(args)
+    if len(devices) * args.workers_per_device > 1:
+        encode_prompts_parallel(args, prompt_items, devices)
+    else:
+        encode_prompts_single(args, prompt_items)
 
     manifest = output_dir / "metadata.jsonl"
+    rows = build_manifest_rows(prompt_items, args.start_index)
     atomic_write_jsonl(manifest, rows)
     print(f"Wrote {len(rows)} samples to {manifest}", flush=True)
 
