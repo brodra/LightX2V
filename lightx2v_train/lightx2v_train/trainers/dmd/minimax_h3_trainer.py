@@ -27,6 +27,8 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
 
     trainer_name = "minimax_h3_t2av_dmd"
     allowed_model_names = {"minimax_h3_t2av"}
+    supports_cdm = True
+    supported_cdm_model_names = frozenset({"minimax_h3_t2av", "minimax_h3_ref2va"})
     default_negative_prompt = ""
     default_lora_target_modules = ("to_q", "to_k", "to_v", "to_out.0", "ff.net.0.proj", "ff.net.2")
     supports_diversity_loss = False
@@ -34,8 +36,6 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
 
     def __init__(self, config):
         super().__init__(config)
-        if self.cdm_enabled:
-            raise ValueError("minimax_h3_t2av_dmd does not support CDM.")
         if self.guidance_scale > 1.0:
             raise ValueError("MiniMax-H3 is guidance-distilled and has no unconditional branch; set training.teacher.guidance_scale to 1.0.")
         h3 = self.training_config.get("minimax_h3", {})
@@ -63,6 +63,20 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             self.video_shift,
             self.audio_shift,
         )
+        algorithm = "cdm" if self.cdm_enabled else "dmd"
+        logger.info(
+            "[train] H3 distill algorithm={} student_fake_ratio=1:{} loss_components={}",
+            algorithm,
+            self.fake_update_ratio,
+            "total=dmd+cdm_weight*cdm" if self.cdm_enabled else "total=dmd",
+        )
+        if self.cdm_enabled:
+            logger.info(
+                "[train] H3 CDM config weight={} warmup_iters={} norm_clip_min={} flow=trajectory_anchor->student_extrapolate->teacher_renoise",
+                self.cdm_trick.config.weight,
+                self.cdm_trick.config.warmup_iters,
+                self.cdm_trick.config.norm_clip_min,
+            )
 
     def _prepare_cached_condition(self, condition):
         return self.model.prepare_text_condition(condition)
@@ -162,7 +176,7 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                 return_dict=False,
             )
 
-    def run_back_simulation(self, condition, latent_shape, end_step_idx, grad_enabled, xt=None, stage=None):
+    def run_back_simulation(self, condition, latent_shape, end_step_idx, grad_enabled, xt=None, stage=None, return_trajectory=False):
         self._log_stage_profile(
             stage,
             "forward",
@@ -177,6 +191,9 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             xt = self.sample_initial_latents(latent_shape)
         self.model.transformer.train()
         x0 = None
+        trajectory_latent = None
+        trajectory_velocity = None
+        trajectory_sigmas = None
         for step_idx in range(end_step_idx + 1):
             self._log_stage_profile(
                 stage,
@@ -196,6 +213,10 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
                     xt[0] + video_sigma * velocity[0],
                     xt[1] + audio_sigma * velocity[1],
                 )
+            if step_idx == end_step_idx:
+                trajectory_latent = (xt[0].detach(), xt[1].detach())
+                trajectory_velocity = (velocity[0].detach(), velocity[1].detach())
+                trajectory_sigmas = (video_sigma.detach(), audio_sigma.detach())
             next_video_sigma = self.video_sigmas_cpu[step_idx + 1].to(self.model.device)
             next_audio_sigma = self.audio_sigmas_cpu[step_idx + 1].to(self.model.device)
             xt = (
@@ -220,7 +241,10 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             step_total=end_step_idx + 1,
             end_step=end_step_idx,
         )
-        return x0[0].to(self.latent_dtype), x0[1].to(self.latent_dtype)
+        generated = x0[0].to(self.latent_dtype), x0[1].to(self.latent_dtype)
+        if return_trajectory:
+            return generated, trajectory_latent, trajectory_velocity, trajectory_sigmas
+        return generated
 
     def _sample_renoise_sigmas(self):
         low = float(self.dmd_config.get("renoise_sigma_min", 0.02))
@@ -237,13 +261,104 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             ((1.0 - sigmas[1]) * latents[1].float() + sigmas[1] * noises[1]).to(latents[1].dtype),
         )
 
+    @staticmethod
+    def _x0_from_clean_velocity(latents, velocity, sigmas):
+        return (
+            (latents[0].float() + sigmas[0] * velocity[0].float()).to(latents[0].dtype),
+            (latents[1].float() + sigmas[1] * velocity[1].float()).to(latents[1].dtype),
+        )
+
+    @staticmethod
+    def _extrapolate_from_trajectory(latents, velocity, from_sigmas, to_sigmas):
+        return (
+            (latents[0].float() + (from_sigmas[0] - to_sigmas[0]) * velocity[0].float()).to(latents[0].dtype),
+            (latents[1].float() + (from_sigmas[1] - to_sigmas[1]) * velocity[1].float()).to(latents[1].dtype),
+        )
+
+    def _compute_cdm_loss(self, condition, latent_shape, trajectory_latent, trajectory_velocity, trajectory_sigmas, current_iter):
+        weight = self.cdm_trick.effective_weight(current_iter)
+        zero = trajectory_latent[0].new_zeros((), dtype=torch.float32)
+        if not self.cdm_enabled or weight == 0:
+            return {"loss": zero, "cdm": zero.detach(), "cdm_weight": zero.detach()}
+
+        student_sigmas = self._sample_renoise_sigmas()
+        self._log_stage_profile(
+            "student",
+            "forward",
+            "cdm_anchor_extrapolate",
+            "begin",
+            source="trajectory_anchor",
+            target="student_sigma",
+        )
+        student_xt = self._extrapolate_from_trajectory(
+            trajectory_latent,
+            trajectory_velocity,
+            trajectory_sigmas,
+            student_sigmas,
+        )
+        self._log_stage_profile(
+            "student",
+            "forward",
+            "cdm_anchor_extrapolate",
+            "end",
+            video_sigma=f"{float(student_sigmas[0]):.6f}",
+            audio_sigma=f"{float(student_sigmas[1]):.6f}",
+        )
+        self._log_stage_profile("student", "forward", "cdm_student_forward", "begin", grad=True)
+        student_velocity = self._predict_velocity(self.model, student_xt, student_sigmas, condition, latent_shape)
+        student_x0 = self._x0_from_clean_velocity(student_xt, student_velocity, student_sigmas)
+        self._log_stage_profile("student", "forward", "cdm_student_forward", "end", grad=True)
+
+        teacher_sigmas = self._sample_renoise_sigmas()
+        teacher_noises = (
+            torch.randn_like(student_x0[0], dtype=torch.float32),
+            torch.randn_like(student_x0[1], dtype=torch.float32),
+        )
+        self._log_stage_profile(
+            "student",
+            "forward",
+            "cdm_teacher_renoise",
+            "begin",
+            source="student_x0",
+            video_sigma=f"{float(teacher_sigmas[0]):.6f}",
+            audio_sigma=f"{float(teacher_sigmas[1]):.6f}",
+        )
+        teacher_xt = self._add_noise(student_x0, teacher_noises, teacher_sigmas)
+        self._log_stage_profile("student", "forward", "cdm_teacher_renoise", "end")
+        with torch.no_grad():
+            self.fake_model.transformer.eval()
+            self.teacher_model.transformer.eval()
+            self._log_stage_profile("student", "forward", "cdm_fake_forward", "begin", grad=False)
+            velocity_fake = self._predict_velocity(self.fake_model, teacher_xt, teacher_sigmas, condition, latent_shape)
+            self._log_stage_profile("student", "forward", "cdm_fake_forward", "end", grad=False)
+            self._log_stage_profile("student", "forward", "cdm_teacher_forward", "begin", grad=False)
+            velocity_teacher = self._predict_velocity(self.teacher_model, teacher_xt, teacher_sigmas, condition, latent_shape)
+            self._log_stage_profile("student", "forward", "cdm_teacher_forward", "end", grad=False)
+            x0_fake = self._x0_from_clean_velocity(teacher_xt, velocity_fake, teacher_sigmas)
+            x0_teacher = self._x0_from_clean_velocity(teacher_xt, velocity_teacher, teacher_sigmas)
+
+        raw_loss = dmd_loss_pair(
+            student_x0,
+            x0_fake,
+            x0_teacher,
+            self.video_loss_weight,
+            self.audio_loss_weight,
+            norm_clip_min=self.cdm_trick.config.norm_clip_min,
+        )
+        return {
+            "loss": weight * raw_loss,
+            "cdm": raw_loss.detach(),
+            "cdm_weight": raw_loss.new_tensor(weight),
+        }
+
     def forward_loss(self, latent_shape, conditions, stage, current_iter=None, initial_noise=None):
-        del current_iter
         condition, _ = conditions
         end_step_idx = self._sample_synced_int(0, self.num_inference_steps)
-        student_steps = end_step_idx + 1
-        fake_steps = 1
-        teacher_steps = 0 if stage == "fake" else 1
+        use_cdm = stage != "fake" and self.cdm_enabled
+        algorithm = "cdm" if use_cdm else "dmd"
+        student_steps = end_step_idx + 1 + (1 if use_cdm else 0)
+        fake_steps = 1 + (1 if use_cdm else 0)
+        teacher_steps = 0 if stage == "fake" else 1 + (1 if use_cdm else 0)
         self._log_stage_profile(
             stage,
             "summary",
@@ -254,16 +369,35 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             teacher_steps=teacher_steps,
             total_steps=student_steps + fake_steps + teacher_steps,
             end_step=end_step_idx,
+            algorithm=algorithm,
+            loss_components="dmd+weighted_cdm" if use_cdm else ("fake_diffusion" if stage == "fake" else "dmd"),
         )
+        if stage == "student":
+            self._log_stage_profile(
+                stage,
+                "summary",
+                "algorithm_flow",
+                "info",
+                flow=(
+                    "rollout->renoise_generated->dmd_score_match->cdm_anchor_extrapolate->cdm_score_match"
+                    if use_cdm
+                    else "rollout->renoise_generated->dmd_score_match"
+                ),
+            )
         self._log_stage_profile(stage, "forward", "forward_loss", "begin")
-        generated = self.run_back_simulation(
+        rollout = self.run_back_simulation(
             condition,
             latent_shape,
             end_step_idx,
             grad_enabled=stage != "fake",
             xt=initial_noise,
             stage=stage,
+            return_trajectory=use_cdm,
         )
+        if use_cdm:
+            generated, trajectory_latent, trajectory_velocity, trajectory_sigmas = rollout
+        else:
+            generated = rollout
         self._log_stage_profile(stage, "forward", "renoise", "begin")
         sigmas = self._sample_renoise_sigmas()
         noises = (torch.randn_like(generated[0], dtype=torch.float32), torch.randn_like(generated[1], dtype=torch.float32))
@@ -314,5 +448,50 @@ class MiniMaxH3T2AVDmdTrainer(VideoDmdTrainer):
             self.audio_loss_weight,
         )
         self._log_stage_profile(stage, "loss", "dmd_loss", "end", value=f"{loss.item():.6f}")
+        result = {"loss": loss, "dmd": loss.detach()}
+        if use_cdm:
+            self._log_stage_profile(stage, "loss", "cdm_loss", "begin")
+            cdm_result = self._compute_cdm_loss(
+                condition,
+                latent_shape,
+                trajectory_latent,
+                trajectory_velocity,
+                trajectory_sigmas,
+                current_iter,
+            )
+            loss = loss + cdm_result["loss"]
+            result = {
+                "loss": loss,
+                "dmd": result["dmd"],
+                "cdm": cdm_result["cdm"],
+                "cdm_weight": cdm_result["cdm_weight"],
+            }
+            self._log_stage_profile(
+                stage,
+                "loss",
+                "cdm_loss",
+                "end",
+                value=f"{cdm_result['cdm'].item():.6f}",
+                weight=f"{cdm_result['cdm_weight'].item():.6f}",
+            )
+            self._log_stage_profile(
+                stage,
+                "loss",
+                "loss_composition",
+                "info",
+                dmd=f"{result['dmd'].item():.6f}",
+                cdm=f"{cdm_result['cdm'].item():.6f}",
+                cdm_weight=f"{cdm_result['cdm_weight'].item():.6f}",
+                total=f"{loss.item():.6f}",
+            )
+        else:
+            self._log_stage_profile(
+                stage,
+                "loss",
+                "loss_composition",
+                "info",
+                dmd=f"{loss.item():.6f}",
+                total=f"{loss.item():.6f}",
+            )
         self._log_stage_profile(stage, "forward", "forward_loss", "end")
-        return {"loss": loss, "dmd": loss.detach()}
+        return result

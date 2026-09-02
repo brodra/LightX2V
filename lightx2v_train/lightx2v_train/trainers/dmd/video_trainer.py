@@ -387,9 +387,12 @@ class VideoDmdTrainer(DmdTrainer):
                 current_iter=current_iter + 1,
                 stage_idx=1,
             )
+            loss_student_value = student_result["loss"]
             loss_dmd_value = student_result["dmd"]
             loss_div_value = student_result["div_loss"]
             loss_real_dmd_value = student_result["real_dmd"]
+            loss_cdm_value = student_result.get("cdm")
+            loss_cdm_weight = student_result.get("cdm_weight")
             loss_fake_value = 0.0
             loss_fake_real_value = 0.0
             for fake_idx in range(self.fake_update_ratio):
@@ -406,26 +409,47 @@ class VideoDmdTrainer(DmdTrainer):
             loss_fake_real_value /= self.fake_update_ratio
 
             current_iter += 1
+            display_student_total = reduce_mean(loss_student_value)
             display_fake = reduce_mean(loss_fake_value)
             display_dmd = reduce_mean(loss_dmd_value) if loss_dmd_value is not None else None
             display_div = reduce_mean(loss_div_value)
             display_real_dmd = reduce_mean(loss_real_dmd_value)
+            display_cdm = reduce_mean(loss_cdm_value) if loss_cdm_value is not None else None
             display_fake_real = reduce_mean(loss_fake_real_value)
             current_lr = self.lr_scheduler.get_last_lr()[0]
             if current_iter == 1 or current_iter % self.train_log_every_iters == 0 or current_iter >= max_train_iters:
                 dmd_text = "nan" if display_dmd is None else f"{display_dmd:.6f}"
-                logger.info(
-                    "[train] iter={}/{} dmd={} div_loss={:.6f} real_dmd={:.6f} fake={:.6f} fake_real={:.6f} lr={:.8f}",
-                    current_iter,
-                    max_train_iters,
-                    dmd_text,
-                    display_div,
-                    display_real_dmd,
-                    display_fake,
-                    display_fake_real,
-                    current_lr,
-                )
+                if display_cdm is not None:
+                    cdm_weight = float(loss_cdm_weight)
+                    logger.info(
+                        "[train] iter={}/{} algorithm=cdm loss_total={:.6f} components=dmd+cdm_w*cdm dmd={} cdm={:.6f} cdm_w={:.6f} div_loss={:.6f} real_dmd={:.6f} fake={:.6f} fake_real={:.6f} lr={:.8f}",
+                        current_iter,
+                        max_train_iters,
+                        display_student_total,
+                        dmd_text,
+                        display_cdm,
+                        cdm_weight,
+                        display_div,
+                        display_real_dmd,
+                        display_fake,
+                        display_fake_real,
+                        current_lr,
+                    )
+                else:
+                    logger.info(
+                        "[train] iter={}/{} algorithm=dmd loss_total={:.6f} components=dmd dmd={} div_loss={:.6f} real_dmd={:.6f} fake={:.6f} fake_real={:.6f} lr={:.8f}",
+                        current_iter,
+                        max_train_iters,
+                        display_student_total,
+                        dmd_text,
+                        display_div,
+                        display_real_dmd,
+                        display_fake,
+                        display_fake_real,
+                        current_lr,
+                    )
                 metrics = {
+                    "train/loss": display_student_total,
                     "train/div_loss": display_div,
                     "train/real_dmd": display_real_dmd,
                     "train/fake": display_fake,
@@ -434,6 +458,10 @@ class VideoDmdTrainer(DmdTrainer):
                 }
                 if display_dmd is not None:
                     metrics["train/dmd"] = display_dmd
+                if display_cdm is not None:
+                    metrics["train/cdm"] = display_cdm
+                if loss_cdm_weight is not None:
+                    metrics["train/cdm_weight"] = float(loss_cdm_weight)
                 self.log_metrics(metrics, step=current_iter)
 
             if save_every_iters and current_iter % save_every_iters == 0:
@@ -499,6 +527,7 @@ class VideoDmdTrainer(DmdTrainer):
                 latent_shape,
                 conditions,
                 stage=stage,
+                current_iter=current_iter,
                 initial_noise=initial_noise,
             )
             self._log_stage_profile(stage, "forward", "forward_loss", "end", micro_idx)
@@ -785,8 +814,10 @@ class VideoDmdTrainer(DmdTrainer):
         latent_shape,
         conditions,
         stage,
+        current_iter=None,
         initial_noise=None,
     ):
+        del current_iter
         condition, negative_condition = conditions
         (
             generated,

@@ -75,16 +75,19 @@ def dmd_loss_pair(
     x_pred_teacher,
     video_weight,
     audio_weight,
+    norm_clip_min=None,
 ):
     video_loss = dmd_loss(
         latents[0],
         x_pred_fake_flow[0],
         x_pred_teacher[0],
+        norm_clip_min=norm_clip_min,
     )
     audio_loss = dmd_loss(
         latents[1],
         x_pred_fake_flow[1],
         x_pred_teacher[1],
+        norm_clip_min=norm_clip_min,
     )
     return video_weight * video_loss + audio_weight * audio_loss
 
